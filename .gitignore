@@ -1,0 +1,44 @@
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+*.egg
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local / runtime data
+data/
+*.wav
+*.mp3
+*.md.bak
+
+# Keep docs markdown; ignore accidental local notes if needed
+# (project README and docs stay tracked)
+
+# Build artifacts (PyInstaller / Inno Setup)
+build/
+dist/
+*.spec.bak
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local screenshots left in project root only (canonical asset: docs/screenshot.png)
+# Leading slash = repository root; keep docs/*.png tracked
+/Screenshot*.png
+/Screenshot*.jpg
+/Снимок*.png
