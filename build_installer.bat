@@ -78,7 +78,7 @@ if errorlevel 1 (
 echo.
 echo ============================================
 echo  Done
-echo  Installer: dist\installer\Vocis-Setup-1.0.0.exe
+echo  Installer: dist\installer\Vocis-Setup-*.exe
 echo  Portable:  dist\Vocis\
 echo ============================================
 dir /b "dist\installer\*.exe" 2>nul
