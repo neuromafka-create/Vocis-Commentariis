@@ -81,6 +81,10 @@ def settings_file() -> Path:
     return app_data_dir() / "settings.json"
 
 
+def dictionary_file() -> Path:
+    return app_data_dir() / "dictionary.json"
+
+
 def models_cache_dir() -> Path:
     path = app_data_dir() / "models"
     path.mkdir(parents=True, exist_ok=True)

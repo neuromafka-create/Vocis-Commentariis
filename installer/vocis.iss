@@ -2,9 +2,9 @@
 ; Build: ISCC.exe installer\vocis.iss  (after PyInstaller produced dist\Vocis)
 
 #define MyAppName "Vocis"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Vocis"
-#define MyAppURL "https://github.com/"
+#define MyAppURL "https://github.com/neuromafka-create/Vocis-Commentariis"
 #define MyAppExeName "Vocis.exe"
 #define MyAppId "Vocis.Commentariis"
 

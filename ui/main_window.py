@@ -26,6 +26,14 @@ from PySide6.QtWidgets import (
 )
 
 from core.clipboard import copy_text
+from core.dictionary import PronunciationDictionary, prepare_transcript
+from core.takes import Take
+from core.paste import (
+    choose_paste_target,
+    current_foreground_hwnd,
+    is_our_window,
+    paste_into,
+)
 from core.history import HistoryItem, HistoryManager
 from core.hotkeys import HotkeyManager
 from core.recorder import AudioRecorder, make_recording_filename
@@ -55,6 +63,20 @@ class MainWindow(QMainWindow):
         # Transcription runs in background; recording is never blocked by it
         self._transcribe_queue: deque[Path] = deque()
         self._active_job: Path | None = None
+        # Hotkey stop remembers the foreground HWND so the finished text
+        # is pasted there, even if transcription takes a while.
+        self._paste_hwnd_by_path: dict[str, int] = {}
+        # Last top-level window that was not Vocis. Recording freezes a copy
+        # so the transcript returns to the editor even if Vocis is in front
+        # when recognition finishes.
+        self._external_hwnd = 0
+        self._recording_target = 0
+        self.dictionary = PronunciationDictionary()
+        self._active_take: Take | None = None
+        self._chunk_takes: dict[str, Take] = {}
+        self._chunk_timer = QTimer(self)
+        self._chunk_timer.setInterval(200)
+        self._chunk_timer.timeout.connect(self._poll_pause_chunks)
 
         self.setWindowTitle("Vocis — диктофон")
         self.setWindowIcon(app_icon())
@@ -69,6 +91,10 @@ class MainWindow(QMainWindow):
 
         # Preload model in background so first stop is faster
         QTimer.singleShot(400, self._preload_model)
+        self._fg_timer = QTimer(self)
+        self._fg_timer.timeout.connect(self._track_foreground)
+        self._fg_timer.start(200)
+        self._track_foreground()
 
     # ── UI ──────────────────────────────────────────────────────────
 
@@ -149,7 +175,7 @@ class MainWindow(QMainWindow):
 
     def _build_hotkeys(self) -> None:
         self.hotkeys = HotkeyManager(self)
-        self.hotkeys.triggered.connect(self.toggle_recording)
+        self.hotkeys.triggered.connect(self._on_hotkey_triggered)
         self.hotkeys.error.connect(self._on_hotkey_error)
         self._register_hotkey()
 
@@ -166,11 +192,23 @@ class MainWindow(QMainWindow):
         if self.tray:
             self.tray.notify("Хоткей", message)
 
+    def _on_hotkey_triggered(self, hwnd: object) -> None:
+        try:
+            target = int(hwnd or 0)
+        except (TypeError, ValueError):
+            target = 0
+        self._toggle_recording(paste_hwnd=target)
+
     def _update_hotkey_hint(self) -> None:
         hotkey = str(self.config.get("hotkey", "ctrl+shift+space"))
+        extra = ""
+        if self.config.get("paste_to_active_window", True):
+            extra += " Готовый текст вставляется в окно, где начали запись."
+        if self.config.get("pause_chunks", True):
+            extra += " Пауза в речи уходит в распознавание сразу."
         self.hint_label.setText(
             f"Глобальный хоткей: {hotkey}  ·  стоп сохраняет аудио; "
-            f"транскрипция идёт в фоне — можно сразу писать дальше"
+            f"транскрипция идёт в фоне — можно сразу писать дальше.{extra}"
         )
 
     def _apply_geometry(self) -> None:
@@ -262,26 +300,49 @@ class MainWindow(QMainWindow):
 
     # ── Recording ───────────────────────────────────────────────────
 
-    def toggle_recording(self) -> None:
+    def _track_foreground(self) -> None:
         if self._is_recording():
-            self._stop_recording()
+            return
+        hwnd = current_foreground_hwnd()
+        if hwnd and not is_our_window(hwnd):
+            self._external_hwnd = hwnd
+
+    def toggle_recording(self) -> None:
+        """Button and tray. The paste target is the last non-Vocis window."""
+        self._toggle_recording(paste_hwnd=0)
+
+    def _toggle_recording(self, paste_hwnd: int) -> None:
+        if self._is_recording():
+            self._stop_recording(paste_hwnd=paste_hwnd)
         else:
-            self._start_recording()
+            self._start_recording(paste_hwnd=paste_hwnd)
 
     def _make_recorder(self) -> AudioRecorder:
         mic = self.config.get("microphone_index")
         sr = int(self.config.get("sample_rate", 16000))
-        return AudioRecorder(sample_rate=sr, channels=1, device=mic)
+        pause = 0.0
+        if self.config.get("pause_chunks", True):
+            try:
+                pause = float(self.config.get("pause_seconds", 1.5))
+            except (TypeError, ValueError):
+                pause = 1.5
+            pause = min(4.0, max(0.6, pause))
+        return AudioRecorder(sample_rate=sr, channels=1, device=mic, pause_seconds=pause)
 
-    def _start_recording(self) -> None:
+    def _start_recording(self, paste_hwnd: int = 0) -> None:
         if self._is_recording():
             return
+        self._track_foreground()
+        self._recording_target = choose_paste_target(paste_hwnd, self._external_hwnd)
         try:
             out_dir = self.config.recordings_dir()
             path = out_dir / make_recording_filename()
             self.recorder = self._make_recorder()
             self.recorder.start(path)
             self._current_audio = path
+            if self.recorder.pause_seconds > 0:
+                self._active_take = Take(path, paste_hwnd=self._recording_target)
+                self._chunk_timer.start()
             self._refresh_status()
             if self.tray:
                 self.tray.notify("Vocis", "Запись начата")
@@ -291,35 +352,74 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Запись", f"Не удалось начать запись:\n{exc}")
             self._refresh_status()
 
-    def _stop_recording(self) -> None:
-        if not self.recorder:
+    def _stop_recording(self, paste_hwnd: int = 0) -> None:
+        self._chunk_timer.stop()
+        recorder = self.recorder
+        if not recorder:
             return
         try:
-            path = self.recorder.stop()
+            path = recorder.stop()
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "Запись", f"Ошибка остановки:\n{exc}")
             self.recorder = None
+            self._active_take = None
             self._refresh_status()
             return
-        finally:
-            self.recorder = None
+        late = recorder.poll_chunks()
+        self.recorder = None
 
         if path is None or not path.exists() or path.stat().st_size < 100:
+            self._active_take = None
+            self._recording_target = 0
             QMessageBox.information(self, "Запись", "Запись слишком короткая или пустая.")
             self._refresh_status()
             return
 
         self._current_audio = path
-        # Free the record button immediately; transcribe in the background
-        self._enqueue_transcription(path)
+        # Target was frozen at start: the editor in front when dictation
+        # began. The stop key may arrive while Vocis itself is in front.
+        target = self._recording_target
+        if (not target or is_our_window(target)) and paste_hwnd:
+            target = choose_paste_target(paste_hwnd, 0)
+        self._recording_target = 0
+        if not self.config.get("paste_to_active_window", True):
+            target = 0
+
+        take = self._active_take
+        self._active_take = None
+        if take is not None:
+            for chunk in late:
+                self._note_chunk(take, chunk)
+            take.paste_hwnd = target
+            take.closed = True
+            if not take.chunks:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                QMessageBox.information(self, "Запись", "В записи не слышно речи.")
+                self._refresh_status()
+                return
+            if take.ready():
+                self._finalize_take(take)
+            else:
+                self._refresh_status()
+            if self.tray:
+                self.tray.notify("Vocis", "Аудио сохранено — можно писать дальше")
+            return
+
+        self._enqueue_transcription(path, paste_hwnd=target)
         self._refresh_status()
         if self.tray:
             self.tray.notify("Vocis", "Аудио сохранено — можно писать дальше")
 
     # ── Transcription queue (background) ────────────────────────────
 
-    def _enqueue_transcription(self, path: Path) -> None:
-        self._transcribe_queue.append(Path(path))
+    def _enqueue_transcription(self, path: Path, paste_hwnd: int = 0) -> None:
+        path = Path(path)
+        if paste_hwnd:
+            self._paste_hwnd_by_path[str(path)] = int(paste_hwnd)
+        self._transcribe_queue.append(path)
         self._pump_transcribe_queue()
 
     def _pump_transcribe_queue(self) -> None:
@@ -360,10 +460,126 @@ class MainWindow(QMainWindow):
 
     def _on_transcribe_ok(self, audio: object, result: object) -> None:
         path = Path(str(audio))
-        text = (getattr(result, "text", None) or "").strip()
+        take = self._chunk_takes.get(str(path))
+        if take is not None:
+            self._finish_chunk(take, path, result)
+            return
+
+        paste_hwnd = self._paste_hwnd_by_path.pop(str(path), 0)
+        text = self._postprocess(getattr(result, "text", None) or "")
         language = getattr(result, "language", None) or str(self.config.get("language", ""))
         duration = getattr(result, "duration", None)
+        done = self._deliver_transcript(path, text, str(language or ""), duration, paste_hwnd)
+        self._active_job = None
+        self._worker = None
+        self._pump_transcribe_queue()
+        self._show_done(done)
 
+    def _on_transcribe_failed(self, audio: object, err: str) -> None:
+        path = Path(str(audio))
+        take = self._chunk_takes.get(str(path))
+        self._paste_hwnd_by_path.pop(str(path), None)
+        self._active_job = None
+        self._worker = None
+        if take is not None:
+            take.fail(path, err)
+            if take.ready():
+                self._finalize_take(take)
+            self._pump_transcribe_queue()
+            self._refresh_status()
+            return
+        self._pump_transcribe_queue()
+        self._refresh_status()
+        QMessageBox.critical(
+            self,
+            "Транскрипция",
+            f"Не удалось распознать речь:\n{path.name}\n\n{err}",
+        )
+
+    def _poll_pause_chunks(self) -> None:
+        recorder = self.recorder
+        take = self._active_take
+        if recorder is None or take is None:
+            return
+        for chunk in recorder.poll_chunks():
+            self._note_chunk(take, chunk)
+
+    def _note_chunk(self, take: Take, chunk: Path) -> None:
+        take.add_chunk(chunk)
+        self._chunk_takes[str(chunk)] = take
+        self._enqueue_transcription(chunk, paste_hwnd=0)
+
+    def _finish_chunk(self, take: Take, path: Path, result: object) -> None:
+        take.complete(
+            path,
+            getattr(result, "text", None) or "",
+            duration=getattr(result, "duration", None),
+            language=str(getattr(result, "language", None) or ""),
+        )
+        self._active_job = None
+        self._worker = None
+        if take.ready():
+            self._finalize_take(take)
+        elif self._active_take is take:
+            partial = take.joined_text()
+            if partial:
+                self.transcript.setPlainText(partial)
+            self._refresh_status()
+            self.statusBar().showMessage("Кусок распознан — запись продолжается", 3000)
+        self._pump_transcribe_queue()
+
+    def _finalize_take(self, take: Take) -> None:
+        raw = take.joined_text()
+        if not raw and take.errors and len(take.errors) == len(take.chunks):
+            self._drop_chunk_files(take)
+            self._refresh_status()
+            QMessageBox.critical(
+                self,
+                "Транскрипция",
+                "Не удалось распознать речь:\n\n" + "\n".join(take.errors.values()),
+            )
+            return
+        text = self._postprocess(raw)
+        done = self._deliver_transcript(
+            take.master,
+            text,
+            take.language or str(self.config.get("language", "")),
+            take.duration,
+            take.paste_hwnd,
+        )
+        errors = list(take.errors.values())
+        self._drop_chunk_files(take)
+        self._show_done(done)
+        if errors:
+            QMessageBox.warning(
+                self,
+                "Транскрипция",
+                "Часть записи не распозналась:\n\n" + "\n".join(errors),
+            )
+
+    def _drop_chunk_files(self, take: Take) -> None:
+        for chunk in take.chunks:
+            self._chunk_takes.pop(str(chunk), None)
+            try:
+                chunk.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _postprocess(self, text: str) -> str:
+        return prepare_transcript(
+            text,
+            clean=bool(self.config.get("clean_speech", True)),
+            entries=self.dictionary.entries if self.config.get("use_dictionary", True) else [],
+        )
+
+    def _deliver_transcript(
+        self,
+        path: Path,
+        text: str,
+        language: str,
+        duration: float | None,
+        paste_hwnd: int,
+    ) -> str:
         text_path = None
         md_path = None
         stem = path.with_suffix("")
@@ -379,52 +595,57 @@ class MainWindow(QMainWindow):
             text=text,
             text_path=text_path,
             md_path=md_path,
-            language=str(language or ""),
+            language=language,
             duration_sec=duration,
             model=str(self.config.get("model_size", "")),
         )
         self.history.add(item)
 
-        # Show latest finished transcript unless the user is mid-edit of another item
-        # Always surface the new result — expected for a dictaphone workflow
+        want_copy = bool(text and self.config.get("copy_to_clipboard", True))
+        want_paste = bool(
+            text and paste_hwnd and self.config.get("paste_to_active_window", True)
+        )
+        pasted = False
+        if want_paste:
+            # Paste before touching Vocis widgets. The hotkey hook is paused
+            # so it cannot eat the injected Ctrl+V. paste_into owns the
+            # clipboard write; a Qt write before it races and blocks the keys.
+            self.hotkeys.pause()
+            try:
+                pasted = paste_into(int(paste_hwnd), text)
+            finally:
+                self.hotkeys.resume()
+        if text and not pasted and (want_copy or want_paste):
+            copy_text(text)
+
         self.transcript.setPlainText(text)
         self._current_item_id = item.id
         self._current_audio = path
         self._reload_history_list(select_id=item.id)
 
-        if self.config.get("copy_to_clipboard", True) and text:
-            copy_text(text)
-            if self.tray:
-                preview = text if len(text) < 80 else text[:77] + "…"
-                self.tray.notify("Транскрипт готов", preview)
+        if text and (want_copy or want_paste) and self.tray:
+            preview = text if len(text) < 80 else text[:77] + "…"
+            title = "Текст вставлен" if pasted else "Транскрипт готов"
+            self.tray.notify(title, preview)
 
-        self._active_job = None
-        self._worker = None
-        self._pump_transcribe_queue()
+        if pasted:
+            return "Готово — текст вставлен в активное окно"
+        if want_paste and want_copy:
+            return "Готово — текст в буфере, вставить не удалось"
+        if want_paste:
+            return "Готово — вставить не удалось"
+        if want_copy:
+            return "Готово — текст в буфере обмена"
+        return "Готово" if text else "Готово (пусто)"
 
+    def _show_done(self, done: str) -> None:
         if self._is_recording():
             self._refresh_status()
-            note = "Транскрипт готов (в буфере)" if text else "Транскрипт готов (пусто)"
-            self.statusBar().showMessage(note, 5000)
+            self.statusBar().showMessage(done, 5000)
         elif self._queue_depth() == 0:
-            if text and self.config.get("copy_to_clipboard", True):
-                self._set_status("Готово — текст в буфере обмена", recording=False)
-            else:
-                self._set_status("Готово" if text else "Готово (пусто)", recording=False)
+            self._set_status(done, recording=False)
         else:
             self._refresh_status()
-
-    def _on_transcribe_failed(self, audio: object, err: str) -> None:
-        path = Path(str(audio))
-        self._active_job = None
-        self._worker = None
-        self._pump_transcribe_queue()
-        self._refresh_status()
-        QMessageBox.critical(
-            self,
-            "Транскрипция",
-            f"Не удалось распознать речь:\n{path.name}\n\n{err}",
-        )
 
     # ── History / clipboard ─────────────────────────────────────────
 
@@ -499,6 +720,7 @@ class MainWindow(QMainWindow):
     def open_settings(self) -> None:
         dlg = SettingsDialog(self.config, self)
         if dlg.exec():
+            self.dictionary.load()
             self._register_hotkey()
             self.transcriber.configure(
                 model_size=str(self.config.get("model_size", "small")),

@@ -23,13 +23,15 @@ class HotkeyManager(QObject):
     The keyboard hook runs in its own thread; Signal is thread-safe in Qt.
     """
 
-    triggered = Signal()
+    # HWND of the foreground window at the moment the hook fired (0 off Windows).
+    triggered = Signal(object)
     error = Signal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._hotkey: str | None = None
         self._handle = None
+        self._paused_hotkey: str | None = None
 
     @property
     def current(self) -> str | None:
@@ -67,7 +69,22 @@ class HotkeyManager(QObject):
         self._handle = None
 
     def _on_hotkey(self) -> None:
-        self.triggered.emit()
+        # Capture before the event is queued onto the Qt thread. By the time
+        # the slot runs, focus may already have moved.
+        from core.paste import current_foreground_hwnd
+
+        self.triggered.emit(current_foreground_hwnd())
+
+    def pause(self) -> None:
+        """Drop the low-level hook so an injected Ctrl+V is not swallowed."""
+        self._paused_hotkey = self._hotkey
+        self.clear()
+
+    def resume(self) -> None:
+        hotkey = self._paused_hotkey
+        self._paused_hotkey = None
+        if hotkey:
+            self.set_hotkey(hotkey)
 
     def shutdown(self) -> None:
         self.clear()

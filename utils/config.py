@@ -20,6 +20,11 @@ DEFAULTS: dict[str, Any] = {
     "microphone_index": None,  # None = system default
     "recordings_dir": "",  # empty = default under app data
     "copy_to_clipboard": True,
+    "paste_to_active_window": True,
+    "clean_speech": True,
+    "pause_chunks": True,
+    "pause_seconds": 1.5,
+    "use_dictionary": True,
     "save_txt": True,
     "save_md": True,
     "window_geometry": "",

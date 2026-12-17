@@ -13,6 +13,8 @@ from typing import Callable
 import numpy as np
 import sounddevice as sd
 
+from core.pause import PauseSplitter
+
 
 @dataclass
 class DeviceInfo:
@@ -70,18 +72,22 @@ class AudioRecorder:
         channels: int = 1,
         device: int | None = None,
         on_level: Callable[[float], None] | None = None,
+        pause_seconds: float = 0,
     ) -> None:
         self.sample_rate = sample_rate
         self.channels = channels
         self.device = device
         self.on_level = on_level
+        self.pause_seconds = pause_seconds
 
         self._q: queue.Queue[np.ndarray] = queue.Queue()
+        self._ready: queue.Queue[Path] = queue.Queue()
         self._stream: sd.InputStream | None = None
         self._writer: threading.Thread | None = None
         self._stop = threading.Event()
         self._recording = False
         self._path: Path | None = None
+        self._part = 0
         self._lock = threading.Lock()
 
     @property
@@ -133,6 +139,19 @@ class AudioRecorder:
             writer.join(timeout=5.0)
         return path
 
+    def poll_chunks(self) -> list[Path]:
+        """Pause-sized WAV paths written since the previous poll.
+
+        Safe to call from the UI thread. After stop(), the tail phrase is
+        included.
+        """
+        found: list[Path] = []
+        while True:
+            try:
+                found.append(self._ready.get_nowait())
+            except queue.Empty:
+                return found
+
     def _callback(self, indata, frames, time_info, status) -> None:  # noqa: ANN001, ARG002
         if status:
             # Over/underrun — keep going
@@ -148,6 +167,11 @@ class AudioRecorder:
 
     def _write_loop(self) -> None:
         assert self._path is not None
+        splitter = (
+            PauseSplitter(self.sample_rate, pause_seconds=self.pause_seconds)
+            if self.pause_seconds > 0
+            else None
+        )
         with wave.open(str(self._path), "wb") as wf:
             wf.setnchannels(self.channels)
             wf.setsampwidth(2)  # 16-bit
@@ -158,9 +182,34 @@ class AudioRecorder:
                     chunk = self._q.get(timeout=0.1)
                 except queue.Empty:
                     continue
-                pcm = np.clip(chunk, -1.0, 1.0)
-                pcm_i16 = (pcm * 32767.0).astype(np.int16)
+                mono = np.clip(chunk.reshape(-1), -1.0, 1.0)
+                pcm_i16 = (mono * 32767.0).astype(np.int16)
                 wf.writeframes(pcm_i16.tobytes())
+                if splitter is not None:
+                    for phrase in splitter.feed(mono):
+                        self._write_part(phrase)
+            if splitter is not None:
+                tail = splitter.flush()
+                if tail is not None:
+                    self._write_part(tail)
+
+    def _write_part(self, samples: np.ndarray) -> None:
+        assert self._path is not None
+        self._part += 1
+        path = self._path.with_name(f"{self._path.stem}_part{self._part:02d}.wav")
+        _write_wav(path, samples, self.sample_rate)
+        self._ready.put(path)
+
+
+def _write_wav(path: Path, samples: np.ndarray, sample_rate: int) -> None:
+    pcm = np.clip(np.asarray(samples, dtype=np.float32).reshape(-1), -1.0, 1.0)
+    pcm_i16 = (pcm * 32767.0).astype(np.int16)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_i16.tobytes())
 
 
 def make_recording_filename(prefix: str = "") -> str:
